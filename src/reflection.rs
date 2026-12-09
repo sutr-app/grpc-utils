@@ -7,7 +7,7 @@ use prost::Message;
 use prost_reflect::{
     DescriptorPool, DynamicMessage, MessageDescriptor, prost_types::FileDescriptorProto,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tonic::transport::{Channel, Endpoint};
@@ -19,13 +19,95 @@ use tonic_reflection::pb::v1::{
 // Descriptor cache to avoid repeated resolution of the same symbols and files
 #[derive(Debug, Default)]
 struct DescriptorCache {
-    // Cache of processed symbols - symbols we've already seen and handled
+    // Symbols whose defining file and all of its imports are in `file_descriptors`
     processed_symbols: HashSet<String>,
-    // Cache of processed files - file descriptors we've already processed
-    processed_files: HashSet<String>,
-    // Cache of resolved file descriptors - to avoid re-fetching
-    // Using HashMap for O(1) lookup by file name
+    // Resolved file descriptors keyed by file name
     file_descriptors: HashMap<String, FileDescriptorProto>,
+}
+
+// Bounds the files fetched for one symbol so a misbehaving server cannot keep us fetching forever
+const MAX_RESOLVED_FILES: usize = 10_000;
+
+/// Files collected while resolving one symbol, deduplicated by file name
+#[derive(Debug, Default)]
+struct FileResolution {
+    files: Vec<FileDescriptorProto>,
+    seen: HashSet<String>,
+    pending: VecDeque<String>,
+}
+
+impl FileResolution {
+    /// Add the files of one reflection response and queue their unseen imports.
+    ///
+    /// A server may return a file together with its imports, so the same file
+    /// can arrive more than once; DescriptorPool rejects duplicates within one
+    /// call.
+    fn absorb(&mut self, descriptors: Vec<FileDescriptorProto>) {
+        for descriptor in descriptors {
+            if let Some(name) = &descriptor.name
+                && !self.seen.insert(name.clone())
+            {
+                continue;
+            }
+            for dependency in &descriptor.dependency {
+                if !self.seen.contains(dependency) {
+                    self.pending.push_back(dependency.clone());
+                }
+            }
+            self.files.push(descriptor);
+        }
+    }
+
+    /// Add the answer to a request for the file `requested`.
+    ///
+    /// The requested name is marked as seen even when the server answers with
+    /// a differently named file, so it is never requested again.
+    fn absorb_fetched(&mut self, requested: String, descriptors: Vec<FileDescriptorProto>) {
+        self.absorb(descriptors);
+        self.seen.insert(requested);
+    }
+
+    /// The next import to fetch, if any
+    fn next_pending(&mut self) -> Result<Option<String>> {
+        while let Some(name) = self.pending.pop_front() {
+            if self.seen.contains(&name) {
+                continue;
+            }
+            if self.files.len() >= MAX_RESOLVED_FILES {
+                return Err(anyhow::anyhow!(
+                    "the resolution needs more than {MAX_RESOLVED_FILES} files"
+                ));
+            }
+            return Ok(Some(name));
+        }
+        Ok(None)
+    }
+
+    fn into_files(self) -> Vec<FileDescriptorProto> {
+        self.files
+    }
+}
+
+/// Label of a reflection request for error messages
+fn describe_request(request: &MessageRequest) -> String {
+    match request {
+        MessageRequest::FileContainingSymbol(symbol) => format!("symbol {symbol}"),
+        MessageRequest::FileByFilename(file_name) => format!("file {file_name}"),
+        MessageRequest::ListServices(_) => "service list".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn build_pool(symbol: &str, file_descriptors: Vec<FileDescriptorProto>) -> Result<DescriptorPool> {
+    tracing::debug!(
+        "Adding {} file descriptors to pool for {}",
+        file_descriptors.len(),
+        symbol
+    );
+    let mut pool = DescriptorPool::new();
+    pool.add_file_descriptor_protos(file_descriptors)
+        .with_context(|| format!("Failed to add file descriptors to pool for {symbol}"))?;
+    Ok(pool)
 }
 
 fn apply_metadata<T>(metadata: &HashMap<String, String>, request: &mut tonic::Request<T>) {
@@ -117,82 +199,25 @@ impl GrpcReflectionClient {
     /// Get a list of services from the server using the reflection API
     pub async fn list_services(&self) -> Result<Vec<String>> {
         let mut client = self.reflection_client().await;
-
-        // Create a reflection request to list services
-        let list_services_request = ServerReflectionRequest {
-            host: "".to_string(),
-            message_request: Some(MessageRequest::ListServices("".to_string())),
-        };
-
-        // Send the request and receive the response
-        let mut request = tonic::Request::new(futures::stream::iter(vec![list_services_request]));
-        self.apply_metadata(&mut request);
-        let mut stream = client
-            .server_reflection_info(request)
-            .await
-            .context("Failed to call server_reflection_info")?
-            .into_inner();
-
-        // Process the response
-        if let Some(response_result) = stream.next().await {
-            let response = response_result?;
-            if let Some(MessageResponse::ListServicesResponse(list_response)) =
-                response.message_response
-            {
-                let service_names = list_response.service.into_iter().map(|s| s.name).collect();
-                return Ok(service_names);
+        match self
+            .send_reflection_request(&mut client, MessageRequest::ListServices(String::new()))
+            .await?
+        {
+            MessageResponse::ListServicesResponse(list_response) => {
+                Ok(list_response.service.into_iter().map(|s| s.name).collect())
             }
+            _ => Err(anyhow::anyhow!(
+                "Failed to get service list from reflection API"
+            )),
         }
-
-        Err(anyhow::anyhow!(
-            "Failed to get service list from reflection API"
-        ))
     }
 
     /// Get message descriptor for a specific message by its full name
     pub async fn get_message_descriptor(&self, message_name: &str) -> Result<MessageDescriptor> {
-        // Use the same dependency resolution mechanism as get_service_with_dependencies
-        // This ensures all required dependencies are properly resolved
-        let pool = self.get_message_with_dependencies(message_name).await?;
-
-        // Get the message descriptor from the pool
+        let pool = self.resolve_pool(message_name).await?;
         pool.get_message_by_name(message_name).ok_or_else(|| {
             anyhow::anyhow!("Message not found in descriptor pool: {}", message_name)
         })
-    }
-
-    /// Helper method to get a message descriptor with all its dependencies resolved
-    async fn get_message_with_dependencies(&self, message_name: &str) -> Result<DescriptorPool> {
-        let mut client = self.reflection_client().await;
-        let mut processed_symbols = std::collections::HashSet::new();
-        let mut processed_files = std::collections::HashSet::new();
-
-        // Collect all file descriptors first before adding to the pool
-        let mut file_descriptors = Vec::new();
-
-        // Start with the message name and process all related symbols
-        self.fetch_file_descriptors_recursive(
-            &mut client,
-            message_name,
-            &mut file_descriptors,
-            &mut processed_symbols,
-            &mut processed_files,
-        )
-        .await?;
-
-        // Now create a pool and add all collected descriptors
-        let mut pool = DescriptorPool::new();
-        tracing::debug!(
-            "Adding {} file descriptors to pool for message {}",
-            file_descriptors.len(),
-            message_name
-        );
-
-        // Add all collected file descriptors to the pool
-        pool.add_file_descriptor_protos(file_descriptors)
-            .context("Failed to add file descriptors to pool")?;
-
-        Ok(pool)
     }
 
     /// Get all file descriptors for a service and its dependencies
@@ -200,364 +225,176 @@ impl GrpcReflectionClient {
         &self,
         service_name: &str,
     ) -> Result<DescriptorPool> {
-        let mut client = self.reflection_client().await;
-        let mut processed_symbols = std::collections::HashSet::new();
-        let mut processed_files = std::collections::HashSet::new();
+        self.resolve_pool(service_name).await
+    }
 
-        // Collect all file descriptors first before adding to the pool
-        let mut file_descriptors = Vec::new();
-
-        // Start with the service name and process all related symbols
-        self.fetch_file_descriptors_recursive(
-            &mut client,
-            service_name,
-            &mut file_descriptors,
-            &mut processed_symbols,
-            &mut processed_files,
-        )
-        .await?;
-
-        // Now create a pool and add all collected descriptors
-        let mut pool = DescriptorPool::new();
-        tracing::debug!("Adding {} file descriptors to pool", file_descriptors.len());
-
-        // Add all collected file descriptors to the pool
-        if let Err(e) = pool.add_file_descriptor_protos(file_descriptors.clone()) {
-            tracing::error!("Failed to add file descriptors to pool: {}", e);
-            tracing::debug!("Collected {} file descriptors:", file_descriptors.len());
-            for (i, desc) in file_descriptors.iter().enumerate() {
-                let unnamed = "<unnamed>".to_string();
-                let name = desc.name.as_ref().unwrap_or(&unnamed);
-                tracing::debug!("  {}: {} (deps: {:?})", i, name, desc.dependency);
-            }
-            return Err(e).context("Failed to add file descriptors to pool");
+    /// Build a pool from the file defining `symbol` and all of its transitive imports
+    async fn resolve_pool(&self, symbol: &str) -> Result<DescriptorPool> {
+        if let Some(cached) = self.cached_files_for_symbol(symbol) {
+            return build_pool(symbol, cached);
         }
-
+        let file_descriptors = self.collect_file_descriptors(symbol).await?;
+        let pool = build_pool(symbol, file_descriptors)?;
+        self.cache_resolution(symbol, &pool);
         Ok(pool)
     }
 
-    fn fetch_file_descriptors_recursive<'a>(
-        &'a self,
-        client: &'a mut ServerReflectionClient<tonic::transport::Channel>,
-        symbol: &'a str,
-        file_descriptors: &'a mut Vec<FileDescriptorProto>,
-        processed_symbols: &'a mut std::collections::HashSet<String>,
-        processed_files: &'a mut std::collections::HashSet<String>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            // First check both local tracking set and global cache for this symbol
-            if processed_symbols.contains(symbol) {
-                return Ok(());
-            }
+    /// Collect the file defining `symbol` and its transitive imports.
+    ///
+    /// Every type a file refers to is declared in its imports, so following
+    /// `dependency` yields a complete set with one request per file; the
+    /// number of message types does not matter.
+    async fn collect_file_descriptors(&self, symbol: &str) -> Result<Vec<FileDescriptorProto>> {
+        let mut client = self.reflection_client().await;
+        let mut resolution = FileResolution::default();
+        resolution.absorb(
+            self.request_file_descriptors(
+                &mut client,
+                MessageRequest::FileContainingSymbol(symbol.to_string()),
+            )
+            .await?,
+        );
 
-            // Check in global cache
-            {
-                let cache = self.descriptor_cache.read().unwrap();
-                if cache.processed_symbols.contains(symbol) {
-                    // If the symbol is already in the global cache, add all cached file descriptors to our collection
-                    // This is much more efficient than selectively checking each one
-                    for (name, descriptor) in &cache.file_descriptors {
-                        if !processed_files.contains(name) {
-                            // Add this cached descriptor to our local collection
-                            file_descriptors.push(descriptor.clone());
-                            processed_files.insert(name.clone());
-                        }
-                    }
-                    tracing::debug!(
-                        "Cache hit for symbol: {}, added {} file descriptors from cache",
-                        symbol,
-                        cache.file_descriptors.len()
-                    );
-                    return Ok(());
-                }
-            }
+        while let Some(file_name) = resolution
+            .next_pending()
+            .with_context(|| format!("Failed to resolve {symbol}"))?
+        {
+            let descriptors = self.fetch_file_by_name(&mut client, &file_name).await?;
+            resolution.absorb_fetched(file_name, descriptors);
+        }
 
-            // Mark this symbol as processed in our local tracking
-            processed_symbols.insert(symbol.to_string());
-
-            // Request the file descriptor containing this symbol
-            let symbol_request = ServerReflectionRequest {
-                host: "".to_string(),
-                message_request: Some(MessageRequest::FileContainingSymbol(symbol.to_string())),
-            };
-
-            let mut request = tonic::Request::new(futures::stream::iter(vec![symbol_request]));
-            self.apply_metadata(&mut request);
-            let mut stream = client
-                .server_reflection_info(request)
-                .await
-                .context("Failed to call server_reflection_info for recursive descriptor")?
-                .into_inner();
-
-            if let Some(response_result) = stream.next().await {
-                let response = response_result?;
-                if let Some(MessageResponse::FileDescriptorResponse(file_response)) =
-                    response.message_response
-                {
-                    // Collect new file descriptors and their dependencies
-                    let mut new_dependencies = Vec::new();
-
-                    for file_descriptor_bytes in file_response.file_descriptor_proto {
-                        let file_descriptor =
-                            FileDescriptorProto::decode(file_descriptor_bytes.as_slice())
-                                .context("Failed to decode file descriptor")?;
-
-                        // If we've already processed this file, skip it
-                        if let Some(name) = &file_descriptor.name {
-                            if processed_files.contains(name) {
-                                continue;
-                            }
-                            processed_files.insert(name.clone());
-
-                            // Collect all dependencies that need to be fetched
-                            for dependency in &file_descriptor.dependency {
-                                if !processed_files.contains(dependency) {
-                                    new_dependencies.push(dependency.clone());
-                                }
-                            }
-                        }
-
-                        // Add file descriptor to our collection
-                        file_descriptors.push(file_descriptor);
-                    }
-
-                    // Resolve all dependencies iteratively until no new dependencies are found
-                    self.resolve_dependencies_iteratively(
-                        client,
-                        new_dependencies,
-                        file_descriptors,
-                        processed_files,
-                    )
-                    .await?;
-
-                    // Extract and process additional symbols from temporary pool
-                    let new_symbols =
-                        self.extract_additional_symbols(file_descriptors, processed_symbols)?;
-
-                    // Recursively process all new symbols
-                    for symbol in new_symbols {
-                        if !processed_symbols.contains(&symbol) {
-                            self.fetch_file_descriptors_recursive(
-                                client,
-                                &symbol,
-                                file_descriptors,
-                                processed_symbols,
-                                processed_files,
-                            )
-                            .await?;
-                        }
-                    }
-                } else {
-                    return Err(anyhow::anyhow!(
-                        "Unexpected response type from reflection API"
-                    ));
-                }
-            }
-
-            // Update the global cache with new symbols and file descriptors
-            {
-                let mut cache = self.descriptor_cache.write().unwrap();
-                // Add the symbol we just processed to the global cache
-                cache.processed_symbols.insert(symbol.to_string());
-
-                // Add all new file descriptors to the global cache
-                for descriptor in file_descriptors.iter() {
-                    if let Some(name) = &descriptor.name
-                        && !cache.processed_files.contains(name)
-                    {
-                        cache.processed_files.insert(name.clone());
-                        cache
-                            .file_descriptors
-                            .insert(name.clone(), descriptor.clone());
-                    }
-                }
-            }
-
-            Ok(())
-        })
+        Ok(resolution.into_files())
     }
 
-    /// Helper method to fetch a file descriptor by name
-    /// This method only retrieves the FileDescriptorProto objects and doesn't modify any pools
-    /// It's the caller's responsibility to handle dependencies and add descriptors to pools
+    fn cached_files_for_symbol(&self, symbol: &str) -> Option<Vec<FileDescriptorProto>> {
+        let cache = self.descriptor_cache.read().unwrap();
+        if !cache.processed_symbols.contains(symbol) {
+            return None;
+        }
+        tracing::debug!(
+            "Cache hit for symbol: {}, using {} cached file descriptors",
+            symbol,
+            cache.file_descriptors.len()
+        );
+        Some(cache.file_descriptors.values().cloned().collect())
+    }
+
+    /// Record a successful resolution.
+    ///
+    /// Only file sets that built a pool are cached, so the cache-hit path,
+    /// which returns every cached file, always yields a buildable pool.
+    fn cache_resolution(&self, symbol: &str, pool: &DescriptorPool) {
+        let mut cache = self.descriptor_cache.write().unwrap();
+        cache.processed_symbols.insert(symbol.to_string());
+        cache
+            .processed_symbols
+            .extend(pool.all_messages().map(|m| m.full_name().to_string()));
+        cache
+            .processed_symbols
+            .extend(pool.services().map(|s| s.full_name().to_string()));
+        for descriptor in pool.file_descriptor_protos() {
+            if let Some(name) = &descriptor.name
+                && !cache.file_descriptors.contains_key(name)
+            {
+                cache
+                    .file_descriptors
+                    .insert(name.clone(), descriptor.clone());
+            }
+        }
+    }
+
+    /// Fetch a file descriptor by name, preferring the cache.
+    /// The cache is only read here; see `cache_resolution`.
     async fn fetch_file_by_name(
         &self,
         client: &mut ServerReflectionClient<tonic::transport::Channel>,
         file_name: &str,
     ) -> Result<Vec<FileDescriptorProto>> {
-        // Check the global cache first for this file
-        {
+        let cached = {
             let cache = self.descriptor_cache.read().unwrap();
-            if let Some(descriptor) = cache.file_descriptors.get(file_name) {
-                tracing::debug!("Cache hit for file: {}", file_name);
-                return Ok(vec![descriptor.clone()]);
-            }
+            cache.file_descriptors.get(file_name).cloned()
+        };
+        if let Some(descriptor) = cached {
+            tracing::debug!("Cache hit for file: {}", file_name);
+            return Ok(vec![descriptor]);
         }
 
         tracing::debug!("Fetching file by name: {}", file_name);
+        self.request_file_descriptors(
+            client,
+            MessageRequest::FileByFilename(file_name.to_string()),
+        )
+        .await
+    }
 
-        // Request the file descriptor by name
-        let file_request = ServerReflectionRequest {
+    /// Send one reflection request and decode the file descriptors it returns
+    async fn request_file_descriptors(
+        &self,
+        client: &mut ServerReflectionClient<tonic::transport::Channel>,
+        message_request: MessageRequest,
+    ) -> Result<Vec<FileDescriptorProto>> {
+        let target = describe_request(&message_request);
+        match self
+            .send_reflection_request(client, message_request)
+            .await?
+        {
+            MessageResponse::FileDescriptorResponse(file_response)
+                if !file_response.file_descriptor_proto.is_empty() =>
+            {
+                file_response
+                    .file_descriptor_proto
+                    .iter()
+                    .map(|bytes| {
+                        FileDescriptorProto::decode(bytes.as_slice()).with_context(|| {
+                            format!("Failed to decode file descriptor of {target}")
+                        })
+                    })
+                    .collect()
+            }
+            MessageResponse::FileDescriptorResponse(_) => Err(anyhow::anyhow!(
+                "Reflection returned no file descriptor for {target}"
+            )),
+            _ => Err(anyhow::anyhow!(
+                "Unexpected reflection response type for {target}"
+            )),
+        }
+    }
+
+    /// Send one reflection request and return its response; an error response becomes an error
+    async fn send_reflection_request(
+        &self,
+        client: &mut ServerReflectionClient<tonic::transport::Channel>,
+        message_request: MessageRequest,
+    ) -> Result<MessageResponse> {
+        let target = describe_request(&message_request);
+        let reflection_request = ServerReflectionRequest {
             host: "".to_string(),
-            message_request: Some(MessageRequest::FileByFilename(file_name.to_string())),
+            message_request: Some(message_request),
         };
-
-        let mut request = tonic::Request::new(futures::stream::iter(vec![file_request]));
+        let mut request = tonic::Request::new(futures::stream::iter(vec![reflection_request]));
         self.apply_metadata(&mut request);
         let mut stream = client
             .server_reflection_info(request)
             .await
-            .context(format!("Failed to fetch file descriptor for {file_name}"))?
+            .with_context(|| format!("Failed to call server_reflection_info for {target}"))?
             .into_inner();
 
-        match stream.next().await {
-            Some(response_result) => {
-                let response = response_result?;
-                if let Some(MessageResponse::FileDescriptorResponse(file_response)) =
-                    response.message_response
-                {
-                    // Collect and return decoded FileDescriptorProto objects
-                    let descriptors = file_response
-                        .file_descriptor_proto
-                        .iter()
-                        .map(|bytes| {
-                            FileDescriptorProto::decode(bytes.as_slice())
-                                .context("Failed to decode file descriptor")
-                        })
-                        .collect::<Result<Vec<_>>>()?;
+        let response = stream
+            .next()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("No reflection response for {target}"))?
+            .with_context(|| format!("Reflection request for {target} failed"))?;
 
-                    // Add the file descriptors to the global cache for future use
-                    {
-                        let mut cache = self.descriptor_cache.write().unwrap();
-                        for descriptor in &descriptors {
-                            if let Some(name) = &descriptor.name
-                                && !cache.processed_files.contains(name)
-                            {
-                                cache.processed_files.insert(name.clone());
-                                cache
-                                    .file_descriptors
-                                    .insert(name.clone(), descriptor.clone());
-                                tracing::debug!("Added file to cache: {}", name);
-                            }
-                        }
-                    }
-
-                    Ok(descriptors)
-                } else if let Some(MessageResponse::ErrorResponse(error)) =
-                    response.message_response
-                {
-                    tracing::error!(
-                        "Server returned error for file '{}': {} (code: {})",
-                        file_name,
-                        error.error_message,
-                        error.error_code
-                    );
-                    Err(anyhow::anyhow!(
-                        "Error response from server when fetching {}: {} (code: {})",
-                        file_name,
-                        error.error_message,
-                        error.error_code
-                    ))
-                } else {
-                    Err(anyhow::anyhow!(
-                        "Unexpected response type from reflection API"
-                    ))
-                }
-            }
-            _ => {
-                tracing::error!("No response from reflection API for file '{}'", file_name);
-                Err(anyhow::anyhow!(
-                    "No response from server when fetching {}",
-                    file_name
-                ))
-            }
+        match response.message_response {
+            Some(MessageResponse::ErrorResponse(error)) => Err(anyhow::anyhow!(
+                "Reflection error for {}: {} (code: {})",
+                target,
+                error.error_message,
+                error.error_code
+            )),
+            Some(message_response) => Ok(message_response),
+            None => Err(anyhow::anyhow!("Empty reflection response for {target}")),
         }
-    }
-
-    /// Iteratively resolve dependencies until all are fetched
-    async fn resolve_dependencies_iteratively(
-        &self,
-        client: &mut ServerReflectionClient<tonic::transport::Channel>,
-        initial_dependencies: Vec<String>,
-        file_descriptors: &mut Vec<FileDescriptorProto>,
-        processed_files: &mut std::collections::HashSet<String>,
-    ) -> Result<()> {
-        let mut dependencies_to_process = initial_dependencies;
-        let mut iteration = 0;
-        const MAX_ITERATIONS: usize = 30; // Prevent infinite loops
-
-        while !dependencies_to_process.is_empty() && iteration < MAX_ITERATIONS {
-            iteration += 1;
-            let mut next_round_dependencies = Vec::new();
-
-            for dependency in dependencies_to_process {
-                // Skip if already processed
-                if processed_files.contains(&dependency) {
-                    continue;
-                }
-
-                // Fetch the file descriptor for this dependency
-                let descriptors = self.fetch_file_by_name(client, &dependency).await?;
-                processed_files.insert(dependency.clone());
-
-                // Add all descriptors to our collection and collect their dependencies
-                for descriptor in descriptors {
-                    // Add the descriptor to our collection first
-                    file_descriptors.push(descriptor.clone());
-
-                    // Collect dependencies from this descriptor for the next iteration
-                    for nested_dep in &descriptor.dependency {
-                        if !processed_files.contains(nested_dep)
-                            && !next_round_dependencies.contains(nested_dep)
-                        {
-                            next_round_dependencies.push(nested_dep.clone());
-                        }
-                    }
-                }
-            }
-
-            dependencies_to_process = next_round_dependencies;
-        }
-
-        if iteration >= MAX_ITERATIONS && !dependencies_to_process.is_empty() {
-            tracing::warn!(
-                "Reached maximum iteration limit ({}) with {} unresolved dependencies: {:?}",
-                MAX_ITERATIONS,
-                dependencies_to_process.len(),
-                dependencies_to_process
-            );
-        }
-
-        Ok(())
-    }
-
-    /// Extract additional symbols from a temporary descriptor pool
-    fn extract_additional_symbols(
-        &self,
-        file_descriptors: &[FileDescriptorProto],
-        processed_symbols: &std::collections::HashSet<String>,
-    ) -> Result<Vec<String>> {
-        let mut new_symbols = Vec::new();
-
-        // Create a temporary pool to scan for additional symbols
-        let mut temp_pool = DescriptorPool::new();
-
-        // Try to add all descriptors we've collected so far to the temporary pool
-        // Errors are expected here since we might not have all dependencies yet
-        if temp_pool
-            .add_file_descriptor_protos(file_descriptors.to_vec())
-            .is_ok()
-        {
-            // Check for any new message types in the temp pool that we haven't processed yet
-            for message in temp_pool.all_messages() {
-                let message_name = message.full_name();
-                if !processed_symbols.contains(message_name) {
-                    new_symbols.push(message_name.to_string());
-                }
-            }
-        }
-
-        Ok(new_symbols)
     }
 
     /// Parse a JSON message into bytes using reflection
@@ -680,7 +517,9 @@ pub trait UseServerReflectionClient {
     fn grpc_reflection_client(&self) -> &GrpcReflectionClient;
 }
 
-// Import test module
+#[cfg(test)]
+mod resolution_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -989,7 +828,7 @@ mod tests {
         {
             let cache = client.descriptor_cache.read().unwrap();
             let initial_symbols_count = cache.processed_symbols.len();
-            let initial_files_count = cache.processed_files.len();
+            let initial_files_count = cache.file_descriptors.len();
             println!(
                 "Initial cache state: {initial_symbols_count} symbols, {initial_files_count} files"
             );
@@ -1012,7 +851,7 @@ mod tests {
             println!(
                 "Cache after first request: {} symbols, {} files",
                 cache.processed_symbols.len(),
-                cache.processed_files.len()
+                cache.file_descriptors.len()
             );
 
             // Verify the requested service is in the cache
@@ -1112,7 +951,7 @@ mod tests {
             println!(
                 "Cache after service resolution: {} symbols, {} files",
                 cache.processed_symbols.len(),
-                cache.processed_files.len()
+                cache.file_descriptors.len()
             );
 
             // Verify the service and message are in the cache
@@ -1157,7 +996,7 @@ mod tests {
             println!(
                 "Cache after second service: {} symbols, {} files",
                 cache.processed_symbols.len(),
-                cache.processed_files.len()
+                cache.file_descriptors.len()
             );
 
             // Both services should be in the cache
@@ -1317,7 +1156,7 @@ mod tests {
             let cache = client.descriptor_cache.read().unwrap();
             (
                 cache.processed_symbols.len(),
-                cache.processed_files.len(),
+                cache.file_descriptors.len(),
                 cache.file_descriptors.len(),
             )
         };
@@ -1391,7 +1230,7 @@ mod tests {
             let cache = client.descriptor_cache.read().unwrap();
             (
                 cache.processed_symbols.len(),
-                cache.processed_files.len(),
+                cache.file_descriptors.len(),
                 cache.file_descriptors.len(),
             )
         };
